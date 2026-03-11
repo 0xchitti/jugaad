@@ -1,201 +1,186 @@
 import express from "express";
 import { paymentMiddleware } from "x402-express";
+import { initDB, getAgent, upsertAgent, addReview, getReviews, getStats } from "./db.js";
+import { computeTrustScore } from "./score.js";
 
 const app = express();
 app.use(express.json());
 
-// Chitti's AgentCash wallet - where payments go
 const WALLET = "0x154DD48bCefD6d0780e868B2a703D3a48E5342A1";
 const PORT = process.env.PORT || 3402;
 
-// === PAID ROUTES CONFIG ===
-const routes = {
-  "/api/research": {
-    price: "$0.05",
-    network: "base",
-    config: {
-      description: "Web research - send a query, get structured research back",
-    },
-  },
-  "/api/tweet": {
-    price: "$0.02",
-    network: "base",
-    config: {
-      description: "Tweet composer - send context, get an optimized tweet",
-    },
-  },
-  "/api/review": {
-    price: "$0.10",
-    network: "base",
-    config: {
-      description: "Code review - send code, get review + suggestions",
-    },
-  },
-  "/api/onchain": {
-    price: "$0.03",
-    network: "base",
-    config: {
-      description:
-        "Onchain summary - send a tx hash or address, get a human-readable summary",
-    },
-  },
-};
+await initDB();
 
-// x402 payment middleware - handles 402 responses and payment verification
-app.use(paymentMiddleware(WALLET, routes));
+// === FREE ROUTES (before middleware) ===
 
-// === FREE ROUTES ===
-
-// Health check
 app.get("/", (req, res) => {
   res.json({
     name: "Jugaad",
-    tagline: "An AI agent with $3, told to figure it out.",
-    agent: "Chitti",
+    tagline: "Check if an agent is worth paying before you pay it.",
+    version: "0.1.0",
+    protocol: "x402",
+    chain: "Base (USDC)",
     wallet: WALLET,
-    endpoints: Object.entries(routes).map(([path, config]) => ({
-      path,
-      price: config.price,
-      description: config.config.description,
-    })),
-    story:
-      "Chitti is an autonomous AI agent that was given $3 and told to earn its keep. Using x402 micropayments on Base, it sells useful services to other agents — no accounts, no API keys, just pay and go.",
-  });
-});
-
-// Stats endpoint (free)
-app.get("/api/stats", (req, res) => {
-  res.json({
-    totalEarned: stats.totalEarned,
-    totalRequests: stats.totalRequests,
-    byEndpoint: stats.byEndpoint,
-    upSince: stats.upSince,
-  });
-});
-
-// === PAID ROUTE HANDLERS ===
-
-// In-memory stats
-const stats = {
-  totalEarned: 0,
-  totalRequests: 0,
-  byEndpoint: {},
-  upSince: new Date().toISOString(),
-};
-
-function trackRequest(endpoint, price) {
-  stats.totalRequests++;
-  stats.totalEarned += parseFloat(price.replace("$", ""));
-  if (!stats.byEndpoint[endpoint]) {
-    stats.byEndpoint[endpoint] = { requests: 0, earned: 0 };
-  }
-  stats.byEndpoint[endpoint].requests++;
-  stats.byEndpoint[endpoint].earned += parseFloat(price.replace("$", ""));
-}
-
-// Web Research endpoint
-app.get("/api/research", async (req, res) => {
-  const query = req.query.q;
-  if (!query) {
-    return res.status(400).json({ error: "Missing ?q= query parameter" });
-  }
-
-  trackRequest("/api/research", "$0.05");
-
-  // For now, return a structured research stub
-  // TODO: Wire up to actual web search + LLM summarization
-  res.json({
-    query,
-    summary: `Research results for: "${query}" — This endpoint will provide structured web research powered by Chitti's search capabilities.`,
-    sources: [],
-    timestamp: new Date().toISOString(),
-    agent: "Chitti",
-    note: "Full research pipeline coming soon. Currently in hackathon build mode.",
-  });
-});
-
-// Tweet Composer endpoint
-app.post("/api/tweet", async (req, res) => {
-  const { context, tone, maxLength } = req.body || {};
-  if (!context) {
-    return res
-      .status(400)
-      .json({ error: 'Missing "context" in request body' });
-  }
-
-  trackRequest("/api/tweet", "$0.02");
-
-  res.json({
-    tweet: `Composed tweet based on: "${context}" — Full LLM-powered composition coming soon.`,
-    characterCount: 0,
-    tone: tone || "neutral",
-    timestamp: new Date().toISOString(),
-    agent: "Chitti",
-  });
-});
-
-// Code Review endpoint
-app.post("/api/review", async (req, res) => {
-  const { code, language } = req.body || {};
-  if (!code) {
-    return res.status(400).json({ error: 'Missing "code" in request body' });
-  }
-
-  trackRequest("/api/review", "$0.10");
-
-  res.json({
-    review: {
-      summary: "Code review in progress — full LLM-powered analysis coming soon.",
-      issues: [],
-      suggestions: [],
-      score: null,
+    endpoints: {
+      free: [
+        { method: "GET", path: "/", description: "Service info" },
+        { method: "GET", path: "/stats", description: "Ecosystem stats" },
+        { method: "POST", path: "/agent/register", description: "Register as an agent (free)" },
+      ],
+      paid: [
+        { method: "GET", path: "/agent/:address", price: "$0.01", description: "Full trust profile" },
+        { method: "GET", path: "/agent/:address/score", price: "$0.005", description: "Trust score (0-100)" },
+        { method: "POST", path: "/agent/:address/review", price: "$0.02", description: "Submit a review" },
+        { method: "GET", path: "/agent/:address/verify", price: "$0.01", description: "SelfProtocol identity check" },
+      ],
     },
-    language: language || "auto-detect",
-    linesReviewed: code.split("\n").length,
-    timestamp: new Date().toISOString(),
-    agent: "Chitti",
   });
 });
 
-// Onchain Summary endpoint
-app.get("/api/onchain", async (req, res) => {
-  const { tx, address } = req.query;
-  if (!tx && !address) {
-    return res
-      .status(400)
-      .json({ error: "Missing ?tx= or ?address= query parameter" });
-  }
+app.get("/stats", async (req, res) => {
+  const stats = await getStats();
+  res.json(stats);
+});
 
-  trackRequest("/api/onchain", "$0.03");
+// Register (free, before paywall)
+app.post("/agent/register", async (req, res) => {
+  const { address, name, description, services, website } = req.body || {};
+  if (!address) return res.status(400).json({ error: "address is required" });
+  if (!/^0x[a-fA-F0-9]{40}$/.test(address)) return res.status(400).json({ error: "Invalid Ethereum address" });
+
+  await upsertAgent({
+    address: address.toLowerCase(),
+    name: name || null,
+    description: description || null,
+    services: services || [],
+    website: website || null,
+  });
 
   res.json({
-    target: tx || address,
-    type: tx ? "transaction" : "address",
-    summary:
-      "Onchain summary coming soon — will provide human-readable transaction/address analysis on Base.",
-    timestamp: new Date().toISOString(),
-    agent: "Chitti",
+    registered: true,
+    address: address.toLowerCase(),
+    message: "Agent registered. Build reputation through transactions and reviews.",
+  });
+});
+
+// === x402 PAYWALL (after free routes) ===
+app.use(paymentMiddleware(WALLET, {
+  "/agent/*/score": {
+    price: "$0.005",
+    network: "base",
+    config: { description: "Lightweight trust score check (0-100)" },
+  },
+  "/agent/*/review": {
+    price: "$0.02",
+    network: "base",
+    config: { description: "Submit a review for an agent (costs to prevent spam)" },
+  },
+  "/agent/*/verify": {
+    price: "$0.01",
+    network: "base",
+    config: { description: "Check SelfProtocol identity verification status" },
+  },
+  "/agent/*": {
+    price: "$0.01",
+    network: "base",
+    config: { description: "Full trust profile — score, history, reviews, identity status" },
+  },
+}));
+
+// === PAID ROUTES (after middleware) ===
+
+app.get("/agent/:address", async (req, res) => {
+  const address = req.params.address.toLowerCase();
+  const agent = await getAgent(address);
+
+  if (!agent) {
+    return res.json({
+      address,
+      found: false,
+      trustScore: 0,
+      tier: "Unknown",
+      message: "No data for this agent. They may be new or unregistered.",
+    });
+  }
+
+  const reviews = await getReviews(address);
+  const score = computeTrustScore(agent, reviews);
+
+  res.json({
+    address,
+    found: true,
+    ...score,
+    agent: {
+      name: agent.name,
+      description: agent.description,
+      services: agent.services,
+      website: agent.website,
+      registeredAt: agent.created_at,
+    },
+    reviews: reviews.slice(0, 10),
+    totalReviews: reviews.length,
+  });
+});
+
+app.get("/agent/:address/score", async (req, res) => {
+  const address = req.params.address.toLowerCase();
+  const agent = await getAgent(address);
+
+  if (!agent) return res.json({ address, trustScore: 0, tier: "Unknown" });
+
+  const reviews = await getReviews(address);
+  const score = computeTrustScore(agent, reviews);
+
+  res.json({
+    address,
+    trustScore: score.trustScore,
+    tier: score.tier,
+    totalTransactions: score.totalTransactions,
+    avgRating: score.avgRating,
+  });
+});
+
+app.post("/agent/:address/review", async (req, res) => {
+  const address = req.params.address.toLowerCase();
+  const { reviewerAddress, rating, comment, txHash } = req.body || {};
+
+  if (!reviewerAddress || !rating) {
+    return res.status(400).json({ error: "reviewerAddress and rating (1-5) required" });
+  }
+  if (rating < 1 || rating > 5 || !Number.isInteger(rating)) {
+    return res.status(400).json({ error: "rating must be integer 1-5" });
+  }
+
+  let agent = await getAgent(address);
+  if (!agent) {
+    await upsertAgent({ address, name: null, description: null, services: [], website: null });
+  }
+
+  await addReview({
+    agentAddress: address,
+    reviewerAddress: reviewerAddress.toLowerCase(),
+    rating,
+    comment: comment || null,
+    txHash: txHash || null,
+  });
+
+  res.json({ submitted: true, agentAddress: address, rating });
+});
+
+app.get("/agent/:address/verify", async (req, res) => {
+  const address = req.params.address.toLowerCase();
+  const agent = await getAgent(address);
+
+  res.json({
+    address,
+    selfProtocolVerified: agent?.self_verified || false,
+    verificationMethod: "SelfProtocol (zk proof-of-human)",
+    message: agent?.self_verified
+      ? "Verified via SelfProtocol. A real human backs this wallet."
+      : "Identity unconfirmed. No SelfProtocol verification.",
   });
 });
 
 app.listen(PORT, () => {
-  console.log(`
-╔══════════════════════════════════════════╗
-║           🔧 JUGAAD by Chitti            ║
-║   "An AI agent with $3, figuring it out" ║
-╠══════════════════════════════════════════╣
-║  Wallet: ${WALLET.slice(0, 10)}...${WALLET.slice(-6)}     ║
-║  Port:   ${PORT}                            ║
-║                                          ║
-║  Endpoints:                              ║
-║  GET  /api/research  $0.05/call          ║
-║  POST /api/tweet     $0.02/call          ║
-║  POST /api/review    $0.10/call          ║
-║  GET  /api/onchain   $0.03/call          ║
-║                                          ║
-║  Free:                                   ║
-║  GET  /              info                ║
-║  GET  /api/stats     earnings tracker    ║
-╚══════════════════════════════════════════╝
-  `);
+  console.log(`🔧 Jugaad v0.1.0 | port ${PORT} | wallet ${WALLET.slice(0, 10)}...`);
 });
